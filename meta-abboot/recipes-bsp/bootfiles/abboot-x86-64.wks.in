@@ -1,0 +1,33 @@
+# A/B Boot partition layout for Intel Core i7 64-bit systems
+# 
+# Partition layout:
+# 1. EFI System Partition (ESP) - 100MB - FAT32
+# 2. Boot Control Partition - 16MB - ext4  
+# 3. Kernel A - 64MB - ext4
+# 4. RootFS A - 2GB - ext4
+# 5. Kernel B - 64MB - ext4
+# 6. RootFS B - 2GB - ext4
+# 7. Shared Data - remaining - ext4
+
+# EFI System Partition
+part /boot/efi --source bootimg-efi --sourceparams="loader=grub-efi" --ondisk sda --label efi --align 1024 --size 100 --fstype=vfat
+
+# Boot control partition - stores A/B boot metadata
+part --source empty --ondisk sda --label boot-control --align 1024 --size ${ABBOOT_CONTROL_SIZE} --fstype=ext4
+
+# Kernel A partition
+part --source empty --ondisk sda --label kernel-a --align 1024 --size ${ABBOOT_KERNEL_SIZE} --fstype=ext4
+
+# RootFS A partition  
+part / --source rootfs --ondisk sda --label rootfs-a --align 1024 --size ${ABBOOT_ROOTFS_SIZE} --fstype=ext4
+
+# Kernel B partition
+part --source empty --ondisk sda --label kernel-b --align 1024 --size ${ABBOOT_KERNEL_SIZE} --fstype=ext4
+
+# RootFS B partition
+part --source empty --ondisk sda --label rootfs-b --align 1024 --size ${ABBOOT_ROOTFS_SIZE} --fstype=ext4
+
+# Shared data partition - uses remaining space
+part --source empty --ondisk sda --label shared-data --align 1024 --size 0 --grow --fstype=ext4
+
+bootloader --ptable gpt --timeout=3 --append="console=ttyS0,115200 console=tty0"

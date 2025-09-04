@@ -1,0 +1,16 @@
+#!/bin/sh
+exec tail -n +3 $0
+# Simple A/B Boot GRUB menu - initramfs handles the A/B logic
+
+menuentry 'A/B Boot System' --class gnu-linux --class gnu --class os {
+    echo 'Loading A/B Boot System...'
+    echo 'Initramfs will handle slot selection'
+    linux /bzImage console=ttyS0,115200 console=tty0 quiet
+    initrd /initramfs-abboot.cpio.gz
+}
+
+menuentry 'A/B Boot System (Debug)' --class gnu-linux --class gnu --class os {
+    echo 'Loading A/B Boot System (Debug Mode)...'
+    linux /bzImage console=ttyS0,115200 console=tty0 abboot.debug=1
+    initrd /initramfs-abboot.cpio.gz
+}

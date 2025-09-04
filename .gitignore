@@ -1,0 +1,59 @@
+# Yocto build artifacts
+build/
+poky/
+meta-openembedded/
+downloads/
+sstate-cache/
+tmp/
+
+# Build outputs
+*.wic
+*.ext4
+*.tar.gz
+*.cpio.gz
+*.rpm
+*.deb
+*.ipk
+
+# Editor and IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Logs
+*.log
+bitbake-cookerdaemon.log
+
+# Cache and temporary files
+cache/
+.cache/
+__pycache__/
+*.pyc
+*.pyo
+
+# Configuration backups
+conf/*.bak
+conf/*~
+
+# SSH keys and secrets
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+
+# Test artifacts
+test-results/
+coverage/
+*.coverage
+
+# Documentation build
+docs/_build/
+*.pdf
+
+# Local development
+local.conf.local
+bblayers.conf.local
+site.conf

@@ -1,0 +1,261 @@
+#!/bin/bash
+#
+# A/B Boot Update Script
+#
+# This script performs updates to the inactive boot slot
+#
+
+set -e
+
+BOOT_CONTROL_DEV="/dev/disk/by-label/boot-control"
+BOOT_CONTROL_TOOL="/sbin/boot-control"
+
+usage() {
+    echo "Usage: $0 [OPTIONS] <update-package>"
+    echo "Update the inactive A/B boot slot"
+    echo ""
+    echo "Arguments:"
+    echo "  update-package    Path to update package (tar.gz containing kernel and rootfs)"
+    echo ""
+    echo "Options:"
+    echo "  -h, --help        Show this help message"
+    echo "  -k, --kernel      Path to kernel image (alternative to package)"
+    echo "  -r, --rootfs      Path to rootfs image (alternative to package)"
+    echo "  -s, --switch      Switch to updated slot after successful update"
+    echo "  -n, --no-verify   Skip verification of updated partitions"
+    echo ""
+    echo "Examples:"
+    echo "  $0 update.tar.gz              # Update from package"
+    echo "  $0 -k bzImage -r rootfs.ext4  # Update from separate files"
+    echo "  $0 -s update.tar.gz           # Update and switch slots"
+}
+
+KERNEL_IMAGE=""
+ROOTFS_IMAGE=""
+UPDATE_PACKAGE=""
+SWITCH_AFTER_UPDATE=0
+VERIFY_UPDATE=1
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -k|--kernel)
+            KERNEL_IMAGE="$2"
+            shift 2
+            ;;
+        -r|--rootfs)
+            ROOTFS_IMAGE="$2"
+            shift 2
+            ;;
+        -s|--switch)
+            SWITCH_AFTER_UPDATE=1
+            shift
+            ;;
+        -n|--no-verify)
+            VERIFY_UPDATE=0
+            shift
+            ;;
+        -*)
+            echo "Unknown option: $1"
+            usage
+            exit 1
+            ;;
+        *)
+            if [[ -z "$UPDATE_PACKAGE" ]]; then
+                UPDATE_PACKAGE="$1"
+            else
+                echo "Error: Multiple update packages specified"
+                usage
+                exit 1
+            fi
+            shift
+            ;;
+    esac
+done
+
+# Validate arguments
+if [[ -z "$UPDATE_PACKAGE" && (-z "$KERNEL_IMAGE" || -z "$ROOTFS_IMAGE") ]]; then
+    echo "Error: Either update package or both kernel and rootfs must be specified"
+    usage
+    exit 1
+fi
+
+if [[ -n "$UPDATE_PACKAGE" && (-n "$KERNEL_IMAGE" || -n "$ROOTFS_IMAGE") ]]; then
+    echo "Error: Cannot specify both update package and individual files"
+    usage
+    exit 1
+fi
+
+# Check if running as root
+if [[ $EUID -ne 0 ]]; then
+    echo "Error: This script must be run as root"
+    exit 1
+fi
+
+# Check if boot control device exists
+if [[ ! -e "$BOOT_CONTROL_DEV" ]]; then
+    echo "Error: Boot control device not found: $BOOT_CONTROL_DEV"
+    exit 1
+fi
+
+# Mount boot control partition
+BOOT_CONTROL_MOUNT="/tmp/boot-control"
+mkdir -p "$BOOT_CONTROL_MOUNT"
+mount "$BOOT_CONTROL_DEV" "$BOOT_CONTROL_MOUNT"
+BOOT_CONTROL_FILE="$BOOT_CONTROL_MOUNT/boot_control"
+
+# Get current active slot
+echo "Reading boot control status..."
+ACTIVE_SLOT=$("$BOOT_CONTROL_TOOL" read "$BOOT_CONTROL_FILE" | grep "Active Slot:" | awk '{print $3}')
+INACTIVE_SLOT=$((1 - ACTIVE_SLOT))
+
+echo "Active slot: $ACTIVE_SLOT"
+echo "Updating inactive slot: $INACTIVE_SLOT"
+
+# Determine target partitions
+if [[ $INACTIVE_SLOT -eq 0 ]]; then
+    KERNEL_DEV="/dev/disk/by-label/kernel-a"
+    ROOTFS_DEV="/dev/disk/by-label/rootfs-a"
+    SLOT_NAME="A"
+else
+    KERNEL_DEV="/dev/disk/by-label/kernel-b"
+    ROOTFS_DEV="/dev/disk/by-label/rootfs-b"
+    SLOT_NAME="B"
+fi
+
+echo "Target kernel partition: $KERNEL_DEV"
+echo "Target rootfs partition: $ROOTFS_DEV"
+
+# Check if target partitions exist
+if [[ ! -e "$KERNEL_DEV" ]]; then
+    echo "Error: Kernel partition not found: $KERNEL_DEV"
+    umount "$BOOT_CONTROL_MOUNT"
+    exit 1
+fi
+
+if [[ ! -e "$ROOTFS_DEV" ]]; then
+    echo "Error: RootFS partition not found: $ROOTFS_DEV"
+    umount "$BOOT_CONTROL_MOUNT"
+    exit 1
+fi
+
+# Extract update package if provided
+if [[ -n "$UPDATE_PACKAGE" ]]; then
+    if [[ ! -f "$UPDATE_PACKAGE" ]]; then
+        echo "Error: Update package not found: $UPDATE_PACKAGE"
+        umount "$BOOT_CONTROL_MOUNT"
+        exit 1
+    fi
+    
+    echo "Extracting update package..."
+    TEMP_DIR=$(mktemp -d)
+    tar -xzf "$UPDATE_PACKAGE" -C "$TEMP_DIR"
+    
+    # Look for kernel and rootfs in extracted files
+    KERNEL_IMAGE=$(find "$TEMP_DIR" -name "bzImage" -o -name "vmlinuz*" -o -name "kernel*" | head -1)
+    ROOTFS_IMAGE=$(find "$TEMP_DIR" -name "*.ext4" -o -name "rootfs*" | head -1)
+    
+    if [[ -z "$KERNEL_IMAGE" ]]; then
+        echo "Error: No kernel image found in update package"
+        rm -rf "$TEMP_DIR"
+        umount "$BOOT_CONTROL_MOUNT"
+        exit 1
+    fi
+    
+    if [[ -z "$ROOTFS_IMAGE" ]]; then
+        echo "Error: No rootfs image found in update package"
+        rm -rf "$TEMP_DIR"
+        umount "$BOOT_CONTROL_MOUNT"
+        exit 1
+    fi
+    
+    echo "Found kernel: $(basename "$KERNEL_IMAGE")"
+    echo "Found rootfs: $(basename "$ROOTFS_IMAGE")"
+fi
+
+# Validate input files
+if [[ ! -f "$KERNEL_IMAGE" ]]; then
+    echo "Error: Kernel image not found: $KERNEL_IMAGE"
+    [[ -n "$TEMP_DIR" ]] && rm -rf "$TEMP_DIR"
+    umount "$BOOT_CONTROL_MOUNT"
+    exit 1
+fi
+
+if [[ ! -f "$ROOTFS_IMAGE" ]]; then
+    echo "Error: RootFS image not found: $ROOTFS_IMAGE"
+    [[ -n "$TEMP_DIR" ]] && rm -rf "$TEMP_DIR"
+    umount "$BOOT_CONTROL_MOUNT"
+    exit 1
+fi
+
+# Update kernel partition
+echo "Updating kernel partition..."
+KERNEL_MOUNT="/tmp/kernel-update"
+mkdir -p "$KERNEL_MOUNT"
+
+# Format and mount kernel partition
+mkfs.ext4 -F "$KERNEL_DEV" >/dev/null 2>&1
+mount "$KERNEL_DEV" "$KERNEL_MOUNT"
+
+# Copy kernel image
+cp "$KERNEL_IMAGE" "$KERNEL_MOUNT/bzImage"
+sync
+
+umount "$KERNEL_MOUNT"
+echo "Kernel update completed"
+
+# Update rootfs partition
+echo "Updating rootfs partition..."
+echo "This may take several minutes..."
+
+# Write rootfs image directly to partition
+dd if="$ROOTFS_IMAGE" of="$ROOTFS_DEV" bs=1M status=progress
+sync
+
+echo "RootFS update completed"
+
+# Verify update if requested
+if [[ $VERIFY_UPDATE -eq 1 ]]; then
+    echo "Verifying update..."
+    
+    # Mount and check kernel partition
+    mount "$KERNEL_DEV" "$KERNEL_MOUNT"
+    if [[ ! -f "$KERNEL_MOUNT/bzImage" ]]; then
+        echo "Error: Kernel verification failed"
+        umount "$KERNEL_MOUNT"
+        [[ -n "$TEMP_DIR" ]] && rm -rf "$TEMP_DIR"
+        umount "$BOOT_CONTROL_MOUNT"
+        exit 1
+    fi
+    umount "$KERNEL_MOUNT"
+    
+    # Check rootfs partition
+    if ! e2fsck -n "$ROOTFS_DEV" >/dev/null 2>&1; then
+        echo "Warning: RootFS filesystem check failed"
+    fi
+    
+    echo "Update verification completed"
+fi
+
+# Update boot control metadata
+echo "Updating boot control metadata..."
+"$BOOT_CONTROL_TOOL" mark-good "$BOOT_CONTROL_FILE" "$INACTIVE_SLOT"
+
+# Cleanup
+[[ -n "$TEMP_DIR" ]] && rm -rf "$TEMP_DIR"
+rmdir "$KERNEL_MOUNT" 2>/dev/null || true
+umount "$BOOT_CONTROL_MOUNT"
+
+echo "Update completed successfully!"
+echo "Updated slot $INACTIVE_SLOT ($SLOT_NAME)"
+
+# Switch slots if requested
+if [[ $SWITCH_AFTER_UPDATE -eq 1 ]]; then
+    echo "Switching to updated slot..."
+    /sbin/abboot-switch
+else
+    echo "Run 'abboot-switch' to activate the updated slot"
+fi

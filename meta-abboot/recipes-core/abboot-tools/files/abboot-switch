@@ -1,0 +1,123 @@
+#!/bin/bash
+#
+# A/B Boot Slot Switching Script
+#
+# This script switches the active boot slot and prepares for reboot
+#
+
+set -e
+
+BOOT_CONTROL_DEV="/dev/disk/by-label/boot-control"
+BOOT_CONTROL_TOOL="/sbin/boot-control"
+
+usage() {
+    echo "Usage: $0 [OPTIONS]"
+    echo "Switch A/B boot slots"
+    echo ""
+    echo "Options:"
+    echo "  -h, --help     Show this help message"
+    echo "  -f, --force    Force switch even if target slot is unbootable"
+    echo "  -n, --no-reboot Don't reboot after switching"
+    echo ""
+    echo "Examples:"
+    echo "  $0              # Switch to inactive slot and reboot"
+    echo "  $0 -n           # Switch to inactive slot without reboot"
+}
+
+FORCE=0
+NO_REBOOT=0
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -f|--force)
+            FORCE=1
+            shift
+            ;;
+        -n|--no-reboot)
+            NO_REBOOT=1
+            shift
+            ;;
+        *)
+            echo "Unknown option: $1"
+            usage
+            exit 1
+            ;;
+    esac
+done
+
+# Check if running as root
+if [[ $EUID -ne 0 ]]; then
+    echo "Error: This script must be run as root"
+    exit 1
+fi
+
+# Check if boot control device exists
+if [[ ! -e "$BOOT_CONTROL_DEV" ]]; then
+    echo "Error: Boot control device not found: $BOOT_CONTROL_DEV"
+    echo "Make sure the boot control partition is properly labeled"
+    exit 1
+fi
+
+# Mount boot control partition if not already mounted
+BOOT_CONTROL_MOUNT="/tmp/boot-control"
+if ! mountpoint -q "$BOOT_CONTROL_MOUNT" 2>/dev/null; then
+    mkdir -p "$BOOT_CONTROL_MOUNT"
+    mount "$BOOT_CONTROL_DEV" "$BOOT_CONTROL_MOUNT"
+    UNMOUNT_NEEDED=1
+fi
+
+BOOT_CONTROL_FILE="$BOOT_CONTROL_MOUNT/boot_control"
+
+# Read current boot control status
+echo "Reading current boot control status..."
+if ! "$BOOT_CONTROL_TOOL" read "$BOOT_CONTROL_FILE"; then
+    echo "Error: Failed to read boot control data"
+    [[ $UNMOUNT_NEEDED -eq 1 ]] && umount "$BOOT_CONTROL_MOUNT"
+    exit 1
+fi
+
+# Get current active slot
+CURRENT_SLOT=$("$BOOT_CONTROL_TOOL" read "$BOOT_CONTROL_FILE" | grep "Active Slot:" | awk '{print $3}')
+TARGET_SLOT=$((1 - CURRENT_SLOT))
+
+echo ""
+echo "Current active slot: $CURRENT_SLOT"
+echo "Target slot: $TARGET_SLOT"
+
+# Check if target slot is bootable (unless forced)
+if [[ $FORCE -eq 0 ]]; then
+    SLOT_STATE=$("$BOOT_CONTROL_TOOL" read "$BOOT_CONTROL_FILE" | grep -A5 "Slot $TARGET_SLOT" | grep "State:" | awk '{print $2}')
+    if [[ "$SLOT_STATE" == "UNBOOTABLE" ]]; then
+        echo "Error: Target slot $TARGET_SLOT is marked as UNBOOTABLE"
+        echo "Use --force to override this check"
+        [[ $UNMOUNT_NEEDED -eq 1 ]] && umount "$BOOT_CONTROL_MOUNT"
+        exit 1
+    fi
+fi
+
+# Perform the switch
+echo "Switching to slot $TARGET_SLOT..."
+if ! "$BOOT_CONTROL_TOOL" switch "$BOOT_CONTROL_FILE"; then
+    echo "Error: Failed to switch boot slots"
+    [[ $UNMOUNT_NEEDED -eq 1 ]] && umount "$BOOT_CONTROL_MOUNT"
+    exit 1
+fi
+
+# Sync and unmount
+sync
+[[ $UNMOUNT_NEEDED -eq 1 ]] && umount "$BOOT_CONTROL_MOUNT"
+
+echo "Successfully switched to slot $TARGET_SLOT"
+
+# Reboot unless --no-reboot specified
+if [[ $NO_REBOOT -eq 0 ]]; then
+    echo "Rebooting in 3 seconds..."
+    sleep 3
+    reboot
+else
+    echo "Reboot required to activate new slot"
+fi

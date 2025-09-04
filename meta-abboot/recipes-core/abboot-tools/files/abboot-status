@@ -1,0 +1,156 @@
+#!/bin/bash
+#
+# A/B Boot Status Display Script
+#
+# This script displays the current A/B boot status
+#
+
+set -e
+
+BOOT_CONTROL_DEV="/dev/disk/by-label/boot-control"
+BOOT_CONTROL_TOOL="/sbin/boot-control"
+
+usage() {
+    echo "Usage: $0 [OPTIONS]"
+    echo "Display A/B boot status"
+    echo ""
+    echo "Options:"
+    echo "  -h, --help     Show this help message"
+    echo "  -j, --json     Output in JSON format"
+    echo "  -q, --quiet    Only show active slot number"
+    echo ""
+}
+
+JSON_OUTPUT=0
+QUIET_OUTPUT=0
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -j|--json)
+            JSON_OUTPUT=1
+            shift
+            ;;
+        -q|--quiet)
+            QUIET_OUTPUT=1
+            shift
+            ;;
+        *)
+            echo "Unknown option: $1"
+            usage
+            exit 1
+            ;;
+    esac
+done
+
+# Check if boot control device exists
+if [[ ! -e "$BOOT_CONTROL_DEV" ]]; then
+    echo "Error: Boot control device not found: $BOOT_CONTROL_DEV"
+    exit 1
+fi
+
+# Mount boot control partition if not already mounted
+BOOT_CONTROL_MOUNT="/tmp/boot-control"
+if ! mountpoint -q "$BOOT_CONTROL_MOUNT" 2>/dev/null; then
+    mkdir -p "$BOOT_CONTROL_MOUNT"
+    mount "$BOOT_CONTROL_DEV" "$BOOT_CONTROL_MOUNT"
+    UNMOUNT_NEEDED=1
+fi
+
+BOOT_CONTROL_FILE="$BOOT_CONTROL_MOUNT/boot_control"
+
+# Read boot control status
+if [[ $QUIET_OUTPUT -eq 1 ]]; then
+    # Just output the active slot number
+    ACTIVE_SLOT=$("$BOOT_CONTROL_TOOL" read "$BOOT_CONTROL_FILE" 2>/dev/null | grep "Active Slot:" | awk '{print $3}')
+    echo "$ACTIVE_SLOT"
+elif [[ $JSON_OUTPUT -eq 1 ]]; then
+    # Parse output and format as JSON
+    OUTPUT=$("$BOOT_CONTROL_TOOL" read "$BOOT_CONTROL_FILE" 2>/dev/null)
+    
+    ACTIVE_SLOT=$(echo "$OUTPUT" | grep "Active Slot:" | awk '{print $3}')
+    BOOT_ATTEMPTS=$(echo "$OUTPUT" | grep "Boot Attempts:" | awk -F'/' '{print $1}' | awk '{print $3}')
+    MAX_ATTEMPTS=$(echo "$OUTPUT" | grep "Boot Attempts:" | awk -F'/' '{print $2}')
+    
+    # Extract slot information
+    SLOT_A_STATE=$(echo "$OUTPUT" | grep -A4 "Slot 0" | grep "State:" | awk '{print $2}')
+    SLOT_A_PRIORITY=$(echo "$OUTPUT" | grep -A4 "Slot 0" | grep "Priority:" | awk '{print $2}')
+    SLOT_A_TRIES=$(echo "$OUTPUT" | grep -A4 "Slot 0" | grep "Tries Remaining:" | awk '{print $3}')
+    SLOT_A_SUCCESS=$(echo "$OUTPUT" | grep -A4 "Slot 0" | grep "Successful Boot:" | awk '{print $3}')
+    
+    SLOT_B_STATE=$(echo "$OUTPUT" | grep -A4 "Slot 1" | grep "State:" | awk '{print $2}')
+    SLOT_B_PRIORITY=$(echo "$OUTPUT" | grep -A4 "Slot 1" | grep "Priority:" | awk '{print $2}')
+    SLOT_B_TRIES=$(echo "$OUTPUT" | grep -A4 "Slot 1" | grep "Tries Remaining:" | awk '{print $3}')
+    SLOT_B_SUCCESS=$(echo "$OUTPUT" | grep -A4 "Slot 1" | grep "Successful Boot:" | awk '{print $3}')
+    
+    cat << EOF
+{
+  "active_slot": $ACTIVE_SLOT,
+  "boot_attempts": $BOOT_ATTEMPTS,
+  "max_boot_attempts": $MAX_ATTEMPTS,
+  "slots": {
+    "0": {
+      "name": "slot-a",
+      "state": "$SLOT_A_STATE",
+      "priority": $SLOT_A_PRIORITY,
+      "tries_remaining": $SLOT_A_TRIES,
+      "successful_boot": $([ "$SLOT_A_SUCCESS" = "Yes" ] && echo "true" || echo "false")
+    },
+    "1": {
+      "name": "slot-b", 
+      "state": "$SLOT_B_STATE",
+      "priority": $SLOT_B_PRIORITY,
+      "tries_remaining": $SLOT_B_TRIES,
+      "successful_boot": $([ "$SLOT_B_SUCCESS" = "Yes" ] && echo "true" || echo "false")
+    }
+  }
+}
+EOF
+else
+    # Standard human-readable output
+    "$BOOT_CONTROL_TOOL" read "$BOOT_CONTROL_FILE"
+    
+    echo ""
+    echo "Partition Information:"
+    
+    # Show partition details
+    for slot in 0 1; do
+        if [[ $slot -eq 0 ]]; then
+            KERNEL_DEV="/dev/disk/by-label/kernel-a"
+            ROOTFS_DEV="/dev/disk/by-label/rootfs-a"
+            SLOT_NAME="A"
+        else
+            KERNEL_DEV="/dev/disk/by-label/kernel-b"
+            ROOTFS_DEV="/dev/disk/by-label/rootfs-b"
+            SLOT_NAME="B"
+        fi
+        
+        echo "  Slot $SLOT_NAME:"
+        if [[ -e "$KERNEL_DEV" ]]; then
+            KERNEL_SIZE=$(lsblk -b -n -o SIZE "$KERNEL_DEV" 2>/dev/null | numfmt --to=iec)
+            echo "    Kernel: $KERNEL_DEV ($KERNEL_SIZE)"
+        else
+            echo "    Kernel: Not found"
+        fi
+        
+        if [[ -e "$ROOTFS_DEV" ]]; then
+            ROOTFS_SIZE=$(lsblk -b -n -o SIZE "$ROOTFS_DEV" 2>/dev/null | numfmt --to=iec)
+            echo "    RootFS: $ROOTFS_DEV ($ROOTFS_SIZE)"
+        else
+            echo "    RootFS: Not found"
+        fi
+    done
+    
+    # Show shared data partition
+    SHARED_DEV="/dev/disk/by-label/shared-data"
+    if [[ -e "$SHARED_DEV" ]]; then
+        SHARED_SIZE=$(lsblk -b -n -o SIZE "$SHARED_DEV" 2>/dev/null | numfmt --to=iec)
+        echo "  Shared Data: $SHARED_DEV ($SHARED_SIZE)"
+    fi
+fi
+
+# Cleanup
+[[ $UNMOUNT_NEEDED -eq 1 ]] && umount "$BOOT_CONTROL_MOUNT" 2>/dev/null || true
